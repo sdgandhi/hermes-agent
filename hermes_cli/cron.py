@@ -191,6 +191,10 @@ def cron_create(args):
     # Defense: reject cron jobs that contain gateway lifecycle commands.
     # Prevents agents from scheduling their own restart/stop, which creates
     # SIGTERM-respawn loops under launchd/systemd KeepAlive (#30719).
+    if getattr(args, "watch_paths", None) and getattr(args, "prompt", None) is None and getattr(args, "schedule", None):
+        args.prompt = args.schedule
+        args.schedule = None
+
     prompt = getattr(args, "prompt", None) or ""
     script = getattr(args, "script", None)
     combined = prompt
@@ -212,7 +216,7 @@ def cron_create(args):
 
     result = _cron_api(
         action="create",
-        schedule=args.schedule,
+        schedule=getattr(args, "schedule", None),
         prompt=args.prompt,
         name=getattr(args, "name", None),
         deliver=getattr(args, "deliver", None),
@@ -222,6 +226,12 @@ def cron_create(args):
         script=getattr(args, "script", None),
         workdir=getattr(args, "workdir", None),
         profile=getattr(args, "profile", None),
+        watch_paths=getattr(args, "watch_paths", None),
+        events=getattr(args, "events", None),
+        patterns=getattr(args, "patterns", None),
+        ignore_patterns=getattr(args, "ignore_patterns", None),
+        recursive=getattr(args, "recursive", None),
+        debounce_seconds=getattr(args, "debounce_seconds", None),
         no_agent=getattr(args, "no_agent", False) or None,
     )
     if not result.get("success"):
@@ -241,7 +251,10 @@ def cron_create(args):
         print(f"  Workdir: {job_data['workdir']}")
     if job_data.get("profile"):
         print(f"  Profile: {job_data['profile']}")
-    print(f"  Next run: {result['next_run_at']}")
+    if result.get("next_run_at"):
+        print(f"  Next run: {result['next_run_at']}")
+    elif job_data.get("trigger", {}).get("kind") == "filesystem":
+        print("  Trigger: filesystem events")
     return 0
 
 
@@ -287,6 +300,12 @@ def cron_edit(args):
         script=getattr(args, "script", None),
         workdir=getattr(args, "workdir", None),
         profile=getattr(args, "profile", None),
+        watch_paths=getattr(args, "watch_paths", None),
+        events=getattr(args, "events", None),
+        patterns=getattr(args, "patterns", None),
+        ignore_patterns=getattr(args, "ignore_patterns", None),
+        recursive=getattr(args, "recursive", None),
+        debounce_seconds=getattr(args, "debounce_seconds", None),
         no_agent=getattr(args, "no_agent", None),
     )
     if not result.get("success"):

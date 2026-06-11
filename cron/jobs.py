@@ -44,6 +44,10 @@ JOBS_FILE = CRON_DIR / "jobs.json"
 _jobs_file_lock = threading.Lock()
 OUTPUT_DIR = CRON_DIR / "output"
 ONESHOT_GRACE_SECONDS = 120
+DEFAULT_FILESYSTEM_EVENTS = ("create", "modify", "delete", "move")
+DEFAULT_FILESYSTEM_DEBOUNCE_SECONDS = 2.0
+MAX_FILESYSTEM_DEBOUNCE_SECONDS = 300.0
+VALID_FILESYSTEM_EVENTS = frozenset(DEFAULT_FILESYSTEM_EVENTS)
 
 # Fields on a cron job that must never change after creation. ``id`` is used
 # as a filesystem path component under ``OUTPUT_DIR``; allowing it to be
@@ -106,6 +110,10 @@ def _schedule_display_for_job(job: Dict[str, Any]) -> str:
     if display:
         return display
 
+    trigger = job.get("trigger")
+    if isinstance(trigger, dict) and trigger.get("kind") == "filesystem":
+        return _filesystem_trigger_display(trigger)
+
     schedule = job.get("schedule")
     if isinstance(schedule, dict):
         for key in ("display", "value", "expr", "run_at"):
@@ -143,6 +151,7 @@ def _normalize_job_record(job: Dict[str, Any]) -> Dict[str, Any]:
         )
         name = label_source[:50].strip() or "cron job"
     normalized["name"] = name
+    normalized["trigger"] = _normalize_trigger_for_read(normalized)
     normalized["schedule_display"] = _schedule_display_for_job(normalized)
 
     state = _coerce_job_text(normalized.get("state")).strip()
@@ -184,6 +193,125 @@ def ensure_dirs():
 # =============================================================================
 # Schedule Parsing
 # =============================================================================
+
+def _normalize_string_list(value: Optional[Any], *, field_name: str) -> List[str]:
+    """Normalize a string-or-list cron field into a non-empty string list."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = [value]
+    else:
+        try:
+            raw_items = list(value)
+        except TypeError as exc:
+            raise ValueError(f"{field_name} must be a string or list of strings") from exc
+
+    normalized: List[str] = []
+    for item in raw_items:
+        text = str(item or "").strip()
+        if text and text not in normalized:
+            normalized.append(text)
+    return normalized
+
+
+def _normalize_watch_path(path: str) -> str:
+    raw = str(path or "").strip()
+    if not raw:
+        raise ValueError("Filesystem trigger paths must not be empty")
+    expanded = Path(raw).expanduser()
+    if not expanded.is_absolute():
+        raise ValueError(
+            f"Filesystem trigger paths must be absolute after '~' expansion (got {raw!r})"
+        )
+    return str(expanded.resolve(strict=False))
+
+
+def _normalize_filesystem_events(events: Optional[Any]) -> List[str]:
+    raw_events = _normalize_string_list(events, field_name="events")
+    if not raw_events:
+        return list(DEFAULT_FILESYSTEM_EVENTS)
+
+    normalized: List[str] = []
+    for event in raw_events:
+        event = event.lower()
+        if event not in VALID_FILESYSTEM_EVENTS:
+            raise ValueError(
+                f"Invalid filesystem event {event!r}. Use one of: "
+                f"{', '.join(sorted(VALID_FILESYSTEM_EVENTS))}"
+            )
+        if event not in normalized:
+            normalized.append(event)
+    return normalized
+
+
+def _normalize_debounce_seconds(value: Optional[Any]) -> float:
+    if value is None:
+        return DEFAULT_FILESYSTEM_DEBOUNCE_SECONDS
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Filesystem trigger debounce_seconds must be a number") from exc
+    if seconds < 0.1:
+        raise ValueError("Filesystem trigger debounce_seconds must be at least 0.1")
+    if seconds > MAX_FILESYSTEM_DEBOUNCE_SECONDS:
+        raise ValueError(
+            f"Filesystem trigger debounce_seconds must be <= {MAX_FILESYSTEM_DEBOUNCE_SECONDS:g}"
+        )
+    return seconds
+
+
+def _filesystem_trigger_display(trigger: Dict[str, Any]) -> str:
+    paths = trigger.get("paths") or []
+    events = trigger.get("events") or []
+    first_path = paths[0] if paths else "?"
+    suffix = "" if len(paths) <= 1 else f" (+{len(paths) - 1} more)"
+    event_text = ",".join(events) if events else "create,modify,delete,move"
+    return f"watch {first_path}{suffix} on {event_text}"
+
+
+def parse_filesystem_trigger(
+    paths: Any,
+    events: Optional[Any] = None,
+    patterns: Optional[Any] = None,
+    ignore_patterns: Optional[Any] = None,
+    recursive: bool = True,
+    debounce_seconds: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Parse and validate a filesystem-triggered cron job definition."""
+    normalized_paths = [_normalize_watch_path(p) for p in _normalize_string_list(paths, field_name="paths")]
+    if not normalized_paths:
+        raise ValueError("Filesystem trigger requires at least one watch path")
+
+    trigger = {
+        "kind": "filesystem",
+        "paths": normalized_paths,
+        "events": _normalize_filesystem_events(events),
+        "patterns": _normalize_string_list(patterns, field_name="patterns") or ["*"],
+        "ignore_patterns": _normalize_string_list(ignore_patterns, field_name="ignore_patterns"),
+        "recursive": bool(recursive),
+        "debounce_seconds": _normalize_debounce_seconds(debounce_seconds),
+    }
+    trigger["display"] = _filesystem_trigger_display(trigger)
+    return trigger
+
+
+def _normalize_trigger_for_read(job: Dict[str, Any]) -> Dict[str, Any]:
+    trigger = job.get("trigger")
+    if isinstance(trigger, dict) and trigger.get("kind") == "filesystem":
+        try:
+            return parse_filesystem_trigger(
+                trigger.get("paths") or [],
+                events=trigger.get("events"),
+                patterns=trigger.get("patterns"),
+                ignore_patterns=trigger.get("ignore_patterns"),
+                recursive=trigger.get("recursive", True),
+                debounce_seconds=trigger.get("debounce_seconds"),
+            )
+        except ValueError:
+            # Preserve malformed hand-edited triggers for diagnostics while
+            # still returning a read-safe job record.
+            return dict(trigger)
+    return {"kind": "time"}
 
 def parse_duration(s: str) -> int:
     """
@@ -549,7 +677,7 @@ def _normalize_profile(profile: Optional[str]) -> Optional[str]:
 
 def create_job(
     prompt: Optional[str],
-    schedule: str,
+    schedule: Optional[str],
     name: Optional[str] = None,
     repeat: Optional[int] = None,
     deliver: Optional[str] = None,
@@ -564,6 +692,7 @@ def create_job(
     enabled_toolsets: Optional[List[str]] = None,
     workdir: Optional[str] = None,
     profile: Optional[str] = None,
+    trigger: Optional[Dict[str, Any]] = None,
     no_agent: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -572,7 +701,8 @@ def create_job(
     Args:
         prompt: The prompt to run (must be self-contained, or a task instruction when skill is set).
                 Ignored when ``no_agent=True`` except as an optional name hint.
-        schedule: Schedule string (see parse_schedule)
+        schedule: Schedule string (see parse_schedule). Optional when
+                ``trigger`` is a filesystem trigger.
         name: Optional friendly name
         repeat: How many times to run (None = forever, 1 = once)
         deliver: Where to deliver output ("origin", "local", "telegram", etc.)
@@ -610,6 +740,10 @@ def create_job(
                 credentials, scripts, skills, and memory paths resolve
                 consistently. ``default`` selects the root profile; empty /
                 None preserves the scheduler's existing behaviour.
+        trigger: Optional structured trigger. Omit for ordinary time-based
+                cron behavior. Filesystem triggers use
+                ``{"kind": "filesystem", ...}`` and run when matching file
+                events arrive from the gateway watcher.
         no_agent: When True, skip the agent entirely — run ``script`` on schedule
                 and deliver its stdout directly. Empty stdout = silent (no
                 delivery). Requires ``script`` to be set. Ideal for classic
@@ -618,14 +752,28 @@ def create_job(
     Returns:
         The created job dict
     """
-    parsed_schedule = parse_schedule(schedule)
+    if trigger and trigger.get("kind") == "filesystem":
+        parsed_trigger = parse_filesystem_trigger(
+            trigger.get("paths") or [],
+            events=trigger.get("events"),
+            patterns=trigger.get("patterns"),
+            ignore_patterns=trigger.get("ignore_patterns"),
+            recursive=trigger.get("recursive", True),
+            debounce_seconds=trigger.get("debounce_seconds"),
+        )
+        parsed_schedule = None
+    else:
+        if not schedule:
+            raise ValueError("schedule is required for time-based cron jobs")
+        parsed_schedule = parse_schedule(schedule)
+        parsed_trigger = {"kind": "time"}
 
     # Normalize repeat: treat 0 or negative values as None (infinite)
     if repeat is not None and repeat <= 0:
         repeat = None
 
     # Auto-set repeat=1 for one-shot schedules if not specified
-    if parsed_schedule["kind"] == "once" and repeat is None:
+    if parsed_schedule and parsed_schedule["kind"] == "once" and repeat is None:
         repeat = 1
 
     # Default delivery to origin if available, otherwise local
@@ -682,7 +830,12 @@ def create_job(
         "no_agent": normalized_no_agent,
         "context_from": context_from,
         "schedule": parsed_schedule,
-        "schedule_display": parsed_schedule.get("display", schedule),
+        "trigger": parsed_trigger,
+        "schedule_display": (
+            parsed_trigger.get("display")
+            if parsed_trigger.get("kind") == "filesystem"
+            else parsed_schedule.get("display", schedule)
+        ),
         "repeat": {
             "times": repeat,  # None = forever
             "completed": 0
@@ -692,7 +845,7 @@ def create_job(
         "paused_at": None,
         "paused_reason": None,
         "created_at": now,
-        "next_run_at": compute_next_run(parsed_schedule),
+        "next_run_at": compute_next_run(parsed_schedule) if parsed_schedule else None,
         "last_run_at": None,
         "last_status": None,
         "last_error": None,
@@ -801,8 +954,27 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
             else:
                 updates["profile"] = _normalize_profile(_profile)
 
+        if "trigger" in updates:
+            _trigger = updates["trigger"]
+            if _trigger is None or _trigger == {} or _trigger == "":
+                updates["trigger"] = {"kind": "time"}
+            elif isinstance(_trigger, dict) and _trigger.get("kind") == "filesystem":
+                updates["trigger"] = parse_filesystem_trigger(
+                    _trigger.get("paths") or [],
+                    events=_trigger.get("events"),
+                    patterns=_trigger.get("patterns"),
+                    ignore_patterns=_trigger.get("ignore_patterns"),
+                    recursive=_trigger.get("recursive", True),
+                    debounce_seconds=_trigger.get("debounce_seconds"),
+                )
+            elif isinstance(_trigger, dict) and _trigger.get("kind") == "time":
+                updates["trigger"] = {"kind": "time"}
+            else:
+                raise ValueError("Cron trigger must be {'kind': 'filesystem', ...} or omitted")
+
         updated = _apply_skill_fields({**job, **updates})
         schedule_changed = "schedule" in updates
+        trigger_changed = "trigger" in updates
 
         if "skills" in updates or "skill" in updates:
             normalized_skills = _normalize_skill_list(updated.get("skill"), updated.get("skills"))
@@ -824,7 +996,26 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
             if updated.get("state") != "paused":
                 updated["next_run_at"] = compute_next_run(updated_schedule)
 
-        if updated.get("enabled", True) and updated.get("state") != "paused" and not updated.get("next_run_at"):
+        if trigger_changed and updated.get("trigger", {}).get("kind") == "filesystem":
+            updated["schedule"] = None
+            updated["schedule_display"] = updated["trigger"].get("display") or _filesystem_trigger_display(updated["trigger"])
+            updated["next_run_at"] = None
+            if updated.get("state") != "paused":
+                updated["state"] = "scheduled"
+                updated["enabled"] = True
+        elif trigger_changed and updated.get("trigger", {}).get("kind") == "time":
+            if not updated.get("schedule"):
+                raise ValueError("Cannot switch to a time trigger without a schedule")
+            updated["schedule_display"] = _schedule_display_for_job(updated)
+            if updated.get("state") != "paused":
+                updated["next_run_at"] = compute_next_run(updated["schedule"])
+
+        if (
+            updated.get("enabled", True)
+            and updated.get("state") != "paused"
+            and not updated.get("next_run_at")
+            and updated.get("trigger", {}).get("kind", "time") != "filesystem"
+        ):
             updated["next_run_at"] = compute_next_run(updated["schedule"])
 
         jobs[i] = updated
@@ -855,7 +1046,8 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
     if not job:
         return None
 
-    next_run_at = compute_next_run(job["schedule"])
+    is_filesystem = job.get("trigger", {}).get("kind") == "filesystem"
+    next_run_at = None if is_filesystem else compute_next_run(job["schedule"])
     return update_job(
         job["id"],
         {
@@ -942,8 +1134,10 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                         save_jobs(jobs)
                         return
                 
+                is_filesystem = job.get("trigger", {}).get("kind") == "filesystem"
+
                 # Compute next run
-                job["next_run_at"] = compute_next_run(job["schedule"], now)
+                job["next_run_at"] = None if is_filesystem else compute_next_run(job["schedule"], now)
 
                 # If no next run, decide whether this is terminal completion
                 # (one-shot) or a transient failure (recurring schedule couldn't
@@ -952,7 +1146,7 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                 # missing runtime dep into "job completed" and the user's
                 # schedule quietly goes off. See issue #16265.
                 if job["next_run_at"] is None:
-                    kind = job.get("schedule", {}).get("kind")
+                    kind = "filesystem" if is_filesystem else job.get("schedule", {}).get("kind")
                     if kind in {"cron", "interval"}:
                         job["state"] = "error"
                         if not job.get("last_error"):
@@ -968,6 +1162,9 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                             job.get("name", job["id"]),
                             kind,
                         )
+                    elif kind == "filesystem":
+                        if job.get("state") != "paused":
+                            job["state"] = "scheduled"
                     else:
                         job["enabled"] = False
                         job["state"] = "completed"
@@ -996,6 +1193,8 @@ def advance_next_run(job_id: str) -> bool:
         jobs = load_jobs()
         for job in jobs:
             if job["id"] == job_id:
+                if job.get("trigger", {}).get("kind") == "filesystem":
+                    return False
                 kind = job.get("schedule", {}).get("kind")
                 if kind not in {"cron", "interval"}:
                     return False
@@ -1035,6 +1234,8 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
 
         next_run = job.get("next_run_at")
         if not next_run:
+            if job.get("trigger", {}).get("kind") == "filesystem":
+                continue
             schedule = job.get("schedule", {})
             kind = schedule.get("kind")
 
@@ -1075,6 +1276,9 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
 
         next_run_dt = _ensure_aware(datetime.fromisoformat(next_run))
         if next_run_dt <= now:
+            if job.get("trigger", {}).get("kind") == "filesystem":
+                due.append(job)
+                continue
             schedule = job.get("schedule", {})
             kind = schedule.get("kind")
 

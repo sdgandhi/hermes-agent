@@ -31,7 +31,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 # Add parent directory to path for imports BEFORE repo-level imports.
 # Without this, standalone invocations (e.g. after `hermes update` reloads
@@ -149,7 +149,7 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run
+from cron.jobs import get_due_jobs, load_jobs, mark_job_run, save_job_output, advance_next_run
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -217,6 +217,53 @@ def _shutdown_parallel_pool() -> None:
 
 
 atexit.register(_shutdown_parallel_pool)
+
+
+def _resolve_max_parallel_workers() -> Optional[int]:
+    """Resolve max parallel cron workers: env var > config.yaml > unbounded."""
+    _max_workers: Optional[int] = None
+    try:
+        _env_par = os.getenv("HERMES_CRON_MAX_PARALLEL", "").strip()
+        if _env_par:
+            _max_workers = int(_env_par) or None
+    except (ValueError, TypeError):
+        logger.warning("Invalid HERMES_CRON_MAX_PARALLEL value; defaulting to unbounded")
+    if _max_workers is None:
+        try:
+            _ucfg = load_config() or {}
+            _cfg_par = (
+                _ucfg.get("cron", {}) if isinstance(_ucfg, dict) else {}
+            ).get("max_parallel_jobs")
+            if _cfg_par is not None:
+                _max_workers = int(_cfg_par) or None
+        except Exception:
+            pass
+    return _max_workers
+
+
+def _filesystem_event_context(events: list[dict]) -> str:
+    """Render coalesced filesystem event metadata for a cron run prompt."""
+    if not events:
+        return ""
+    lines = [
+        "[Filesystem trigger event context]",
+        f"Coalesced events: {len(events)}",
+    ]
+    for idx, event in enumerate(events[:50], start=1):
+        event_type = event.get("event_type") or event.get("type") or "unknown"
+        path = event.get("path") or event.get("src_path") or ""
+        old_path = event.get("old_path") or event.get("dest_path") or ""
+        ts = event.get("timestamp") or ""
+        detail = f"{idx}. {event_type}: {path}"
+        if old_path:
+            detail += f" -> {old_path}"
+        if ts:
+            detail += f" at {ts}"
+        lines.append(detail)
+    if len(events) > 50:
+        lines.append(f"... {len(events) - 50} additional event(s) omitted")
+    lines.append("[/Filesystem trigger event context]")
+    return "\n".join(lines)
 
 
 # Backward-compatible module override used by tests and emergency monkeypatches.
@@ -1960,6 +2007,187 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
             logger.debug("Job '%s': failed to reap stale auxiliary clients: %s", job_id, e)
 
 
+def dispatch_jobs(
+    jobs: List[dict],
+    *,
+    verbose: bool = True,
+    adapters=None,
+    loop=None,
+    sync: bool = True,
+    advance_time_jobs: bool = False,
+) -> int:
+    """Dispatch cron jobs through the shared execution/delivery pipeline."""
+    if not jobs:
+        return 0
+
+    # Advance next_run_at for all recurring time jobs FIRST, before any
+    # execution begins. Filesystem jobs have no next time run to advance.
+    if advance_time_jobs:
+        for job in jobs:
+            advance_next_run(job["id"])
+
+    _max_workers = _resolve_max_parallel_workers()
+
+    if verbose:
+        logger.info(
+            "Running %d job(s) in parallel (max_workers=%s)",
+            len(jobs),
+            _max_workers if _max_workers else "unbounded",
+        )
+
+    def _process_job(job: dict) -> bool:
+        """Run one due job end-to-end: execute, save, deliver, mark."""
+        try:
+            success, output, final_response, error = run_job(job)
+
+            output_file = save_job_output(job["id"], output)
+            if verbose:
+                logger.info("Output saved to: %s", output_file)
+
+            # Deliver the final response to the origin/target chat.
+            # If the agent responded with [SILENT], skip delivery (but
+            # output is already saved above). Failed jobs always deliver.
+            deliver_content = final_response if success else f"⚠️ Cron job '{job.get('name', job['id'])}' failed:\n{error}"
+            should_deliver = bool(deliver_content.strip())
+            if should_deliver and success and SILENT_MARKER in deliver_content.strip().upper():
+                logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
+                should_deliver = False
+
+            delivery_error = None
+            if should_deliver:
+                try:
+                    delivery_error = _deliver_result(job, deliver_content, adapters=adapters, loop=loop)
+                except Exception as de:
+                    delivery_error = str(de)
+                    logger.error("Delivery failed for job %s: %s", job["id"], de)
+
+            if success and not final_response.strip():
+                success = False
+                error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
+
+            mark_job_run(job["id"], success, error, delivery_error=delivery_error)
+            return True
+
+        except Exception as e:
+            logger.error("Error processing job %s: %s", job['id'], e)
+            mark_job_run(job["id"], False, str(e))
+            return False
+
+    # Partition jobs: jobs with a per-job workdir and/or profile touch
+    # process-global runtime state inside run_job. They must stay sequential.
+    sequential_jobs = [
+        j for j in jobs
+        if (j.get("workdir") or "").strip() or (j.get("profile") or "").strip()
+    ]
+    parallel_jobs = [
+        j for j in jobs
+        if not ((j.get("workdir") or "").strip() or (j.get("profile") or "").strip())
+    ]
+
+    _results: list = []
+    _all_futures: list = []
+
+    def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor):
+        """Submit a job fire-and-forget with the in-flight dedup guard."""
+        job_id = job["id"]
+        with _running_lock:
+            if job_id in _running_job_ids:
+                logger.info("Job '%s' already running — skipping", job.get("name", job_id))
+                return None
+            _running_job_ids.add(job_id)
+        _ctx = contextvars.copy_context()
+
+        def _run_and_release(j=job, ctx=_ctx):
+            try:
+                return ctx.run(_process_job, j)
+            finally:
+                with _running_lock:
+                    _running_job_ids.discard(j["id"])
+
+        return pool.submit(_run_and_release)
+
+    if sequential_jobs:
+        seq_pool = _get_sequential_pool()
+        for job in sequential_jobs:
+            fut = _submit_with_guard(job, seq_pool)
+            if fut is None:
+                continue
+            _all_futures.append(fut)
+            if not sync:
+                _results.append(True)
+
+    if parallel_jobs:
+        pool = _get_parallel_pool(_max_workers)
+        for job in parallel_jobs:
+            fut = _submit_with_guard(job, pool)
+            if fut is None:
+                continue
+            _all_futures.append(fut)
+            if not sync:
+                _results.append(True)
+
+    def _sweep_mcp_orphans() -> None:
+        try:
+            from tools.mcp_tool import _kill_orphaned_mcp_children
+            _kill_orphaned_mcp_children()
+        except Exception as _e:
+            logger.debug("Post-tick MCP orphan cleanup failed: %s", _e)
+
+    if sync:
+        for f in concurrent.futures.as_completed(_all_futures):
+            try:
+                _results.append(f.result())
+            except Exception as exc:
+                logger.error("Cron job future failed: %s", exc)
+                _results.append(False)
+        _sweep_mcp_orphans()
+        return sum(_results)
+
+    if _all_futures:
+        _remaining = [len(_all_futures)]
+
+        def _on_done(_f: concurrent.futures.Future) -> None:
+            _remaining[0] -= 1
+            if _remaining[0] <= 0:
+                _sweep_mcp_orphans()
+
+        for _f in _all_futures:
+            _f.add_done_callback(_on_done)
+    else:
+        _sweep_mcp_orphans()
+
+    return sum(_results)
+
+
+def dispatch_filesystem_jobs(
+    job_events: Dict[str, List[dict]],
+    *,
+    adapters=None,
+    loop=None,
+    sync: bool = False,
+    verbose: bool = False,
+) -> int:
+    """Dispatch enabled filesystem-triggered jobs with coalesced event context."""
+    if not job_events:
+        return 0
+    requested = set(job_events)
+    jobs: list[dict] = []
+    for job in load_jobs():
+        if job.get("id") not in requested or not job.get("enabled", True):
+            continue
+        if (job.get("trigger") or {}).get("kind") != "filesystem":
+            continue
+        events = list(job_events.get(job["id"]) or [])
+        event_context = _filesystem_event_context(events)
+        if event_context:
+            job = dict(job)
+            prompt = job.get("prompt") or ""
+            job["prompt"] = f"{event_context}\n\n{prompt}" if prompt else event_context
+            job["_filesystem_events"] = events
+        jobs.append(job)
+    return dispatch_jobs(jobs, verbose=verbose, adapters=adapters, loop=loop, sync=sync)
+
+
 def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> int:
     """
     Check and run all due jobs.
@@ -2002,201 +2230,14 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
         if verbose:
             logger.info("%s - %s job(s) due", _hermes_now().strftime('%H:%M:%S'), len(due_jobs))
 
-        # Advance next_run_at for all recurring jobs FIRST, under the file lock,
-        # before any execution begins.  This preserves at-most-once semantics.
-        # For parallel jobs that are already running, advance_next_run keeps
-        # bumping next_run_at forward so the grace window never expires.
-        # mark_job_run() overwrites next_run_at on completion.
-        for job in due_jobs:
-            advance_next_run(job["id"])
-
-        # Resolve max parallel workers: env var > config.yaml > unbounded.
-        # Set HERMES_CRON_MAX_PARALLEL=1 to restore old serial behaviour.
-        _max_workers: Optional[int] = None
-        try:
-            _env_par = os.getenv("HERMES_CRON_MAX_PARALLEL", "").strip()
-            if _env_par:
-                _max_workers = int(_env_par) or None
-        except (ValueError, TypeError):
-            logger.warning("Invalid HERMES_CRON_MAX_PARALLEL value; defaulting to unbounded")
-        if _max_workers is None:
-            try:
-                _ucfg = load_config() or {}
-                _cfg_par = (
-                    _ucfg.get("cron", {}) if isinstance(_ucfg, dict) else {}
-                ).get("max_parallel_jobs")
-                if _cfg_par is not None:
-                    _max_workers = int(_cfg_par) or None
-            except Exception:
-                pass
-
-        if verbose:
-            logger.info(
-                "Running %d job(s) in parallel (max_workers=%s)",
-                len(due_jobs),
-                _max_workers if _max_workers else "unbounded",
-            )
-
-        def _process_job(job: dict) -> bool:
-            """Run one due job end-to-end: execute, save, deliver, mark."""
-            try:
-                success, output, final_response, error = run_job(job)
-
-                output_file = save_job_output(job["id"], output)
-                if verbose:
-                    logger.info("Output saved to: %s", output_file)
-
-                # Deliver the final response to the origin/target chat.
-                # If the agent responded with [SILENT], skip delivery (but
-                # output is already saved above).  Failed jobs always deliver.
-                deliver_content = final_response if success else f"⚠️ Cron job '{job.get('name', job['id'])}' failed:\n{error}"
-                # Treat whitespace-only final responses the same as empty
-                # responses: do not deliver a blank message, and let the
-                # empty-response guard below mark the run as a soft failure.
-                should_deliver = bool(deliver_content.strip())
-                if should_deliver and success and SILENT_MARKER in deliver_content.strip().upper():
-                    logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
-                    should_deliver = False
-
-                delivery_error = None
-                if should_deliver:
-                    try:
-                        delivery_error = _deliver_result(job, deliver_content, adapters=adapters, loop=loop)
-                    except Exception as de:
-                        delivery_error = str(de)
-                        logger.error("Delivery failed for job %s: %s", job["id"], de)
-
-                # Treat empty final_response as a soft failure so last_status
-                # is not "ok" — the agent ran but produced nothing useful.
-                # (issue #8585)
-                if success and not final_response.strip():
-                    success = False
-                    error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
-
-                mark_job_run(job["id"], success, error, delivery_error=delivery_error)
-                return True
-
-            except Exception as e:
-                logger.error("Error processing job %s: %s", job['id'], e)
-                mark_job_run(job["id"], False, str(e))
-                return False
-
-        # Partition due jobs: jobs with a per-job workdir and/or profile touch
-        # process-global runtime state inside run_job. Workdir jobs temporarily
-        # set os.environ["TERMINAL_CWD"]; profile jobs use a context-local
-        # Hermes home override, scheduler _hermes_home hook, and temporary
-        # profile .env load into os.environ with snapshot/restore. They MUST run
-        # sequentially to avoid corrupting each other. Jobs without either field
-        # stay parallel-safe.
-        sequential_jobs = [
-            j for j in due_jobs
-            if (j.get("workdir") or "").strip() or (j.get("profile") or "").strip()
-        ]
-        parallel_jobs = [
-            j for j in due_jobs
-            if not ((j.get("workdir") or "").strip() or (j.get("profile") or "").strip())
-        ]
-
-        _results: list = []
-        _all_futures: list = []
-
-        def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor):
-            """Submit a job fire-and-forget with the in-flight dedup guard.
-
-            Returns the future, or None if the job was skipped because a prior
-            tick's run of the same job is still in flight.  The running-set
-            membership is released in the worker's finally block.
-            """
-            job_id = job["id"]
-            with _running_lock:
-                if job_id in _running_job_ids:
-                    logger.info("Job '%s' already running — skipping", job.get("name", job_id))
-                    return None
-                _running_job_ids.add(job_id)
-            _ctx = contextvars.copy_context()
-
-            def _run_and_release(j=job, ctx=_ctx):
-                try:
-                    return ctx.run(_process_job, j)
-                finally:
-                    with _running_lock:
-                        _running_job_ids.discard(j["id"])
-
-            return pool.submit(_run_and_release)
-
-        # Sequential pass for env/context-mutating (workdir/profile) jobs.
-        # Queued to a persistent single-thread pool so they run one at a time
-        # WITHOUT blocking the ticker thread — a long workdir/profile job no
-        # longer starves the rest of the schedule (same fix as the parallel
-        # pass, just serialized).  The in-flight guard prevents a still-running
-        # job from being re-queued on the next tick.
-        if sequential_jobs:
-            seq_pool = _get_sequential_pool()
-            for job in sequential_jobs:
-                fut = _submit_with_guard(job, seq_pool)
-                if fut is None:
-                    continue
-                _all_futures.append(fut)
-                if not sync:
-                    _results.append(True)  # optimistically counted
-
-        # Parallel pass — persistent pool, non-blocking dispatch.
-        # Jobs that are already running (from a previous tick) are skipped.
-        # mark_job_run() updates next_run_at on completion, so the next tick
-        # after completion finds the job due again naturally.  No catch-up
-        # queue needed.
-        if parallel_jobs:
-            pool = _get_parallel_pool(_max_workers)
-            for job in parallel_jobs:
-                fut = _submit_with_guard(job, pool)
-                if fut is None:
-                    continue
-                _all_futures.append(fut)
-                if not sync:
-                    _results.append(True)  # optimistically counted
-
-        # Best-effort sweep of MCP stdio subprocesses that survived their
-        # session teardown.  Must run AFTER jobs finish so active sessions
-        # (including live user chats) are never touched — only PIDs explicitly
-        # detected as orphans in tools.mcp_tool._run_stdio's finally block are
-        # reaped.
-        def _sweep_mcp_orphans() -> None:
-            try:
-                from tools.mcp_tool import _kill_orphaned_mcp_children
-                _kill_orphaned_mcp_children()
-            except Exception as _e:
-                logger.debug("Post-tick MCP orphan cleanup failed: %s", _e)
-
-        if sync:
-            # Sync mode (tests / manual ticks): wait for all dispatched jobs,
-            # collect results, then sweep once.
-            for f in concurrent.futures.as_completed(_all_futures):
-                try:
-                    _results.append(f.result())
-                except Exception as exc:
-                    logger.error("Cron job future failed: %s", exc)
-                    _results.append(False)
-            _sweep_mcp_orphans()
-            return sum(_results)
-
-        # Async (gateway ticker) mode: don't block.  Sweep orphans via a
-        # done-callback fired after the LAST dispatched job completes, so the
-        # sweep still happens after jobs finish without stalling the tick.
-        if _all_futures:
-            _remaining = [len(_all_futures)]
-
-            def _on_done(_f: concurrent.futures.Future) -> None:
-                _remaining[0] -= 1
-                if _remaining[0] <= 0:
-                    _sweep_mcp_orphans()
-
-            for _f in _all_futures:
-                _f.add_done_callback(_on_done)
-        else:
-            # Nothing dispatched (all skipped / no due jobs) — sweep inline.
-            _sweep_mcp_orphans()
-
-        return sum(_results)
+        return dispatch_jobs(
+            due_jobs,
+            verbose=verbose,
+            adapters=adapters,
+            loop=loop,
+            sync=sync,
+            advance_time_jobs=True,
+        )
     finally:
         if fcntl:
             try:

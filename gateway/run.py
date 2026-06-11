@@ -19845,6 +19845,17 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         name="cron-ticker",
     )
     cron_thread.start()
+
+    fs_cron_watcher = None
+    try:
+        from cron.fs_watcher import FilesystemCronWatcher
+        fs_cron_watcher = FilesystemCronWatcher(
+            adapters=runner.adapters,
+            loop=asyncio.get_running_loop(),
+        )
+        fs_cron_watcher.start()
+    except Exception as exc:
+        logger.warning("Filesystem cron watcher failed to start: %s", exc)
     
     # Wait for shutdown
     await runner.wait_for_shutdown()
@@ -19855,6 +19866,8 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         return False
     
     # Stop cron ticker cleanly
+    if fs_cron_watcher is not None:
+        fs_cron_watcher.stop()
     cron_stop.set()
     cron_thread.join(timeout=5)
 

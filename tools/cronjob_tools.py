@@ -23,6 +23,7 @@ from cron.jobs import (
     AmbiguousJobReference,
     create_job,
     list_jobs,
+    parse_filesystem_trigger,
     parse_schedule,
     pause_job,
     remove_job,
@@ -453,6 +454,8 @@ def _format_job(job: Dict[str, Any]) -> Dict[str, Any]:
         result["workdir"] = job["workdir"]
     if job.get("profile"):
         result["profile"] = job["profile"]
+    if job.get("trigger"):
+        result["trigger"] = job["trigger"]
     return result
 
 
@@ -476,6 +479,12 @@ def cronjob(
     enabled_toolsets: Optional[List[str]] = None,
     workdir: Optional[str] = None,
     profile: Optional[str] = None,
+    watch_paths: Optional[List[str]] = None,
+    events: Optional[List[str]] = None,
+    patterns: Optional[List[str]] = None,
+    ignore_patterns: Optional[List[str]] = None,
+    recursive: Optional[bool] = None,
+    debounce_seconds: Optional[float] = None,
     no_agent: Optional[bool] = None,
     task_id: str = None,
 ) -> str:
@@ -486,8 +495,18 @@ def cronjob(
         normalized = (action or "").strip().lower()
 
         if normalized == "create":
-            if not schedule:
-                return tool_error("schedule is required for create", success=False)
+            trigger = None
+            if watch_paths:
+                trigger = parse_filesystem_trigger(
+                    watch_paths,
+                    events=events,
+                    patterns=patterns,
+                    ignore_patterns=ignore_patterns,
+                    recursive=True if recursive is None else recursive,
+                    debounce_seconds=debounce_seconds,
+                )
+            elif not schedule:
+                return tool_error("schedule is required for create unless watch_paths is set", success=False)
             canonical_skills = _canonical_skills(skill, skills)
             _no_agent = bool(no_agent)
             # Job-shape validation differs by mode:
@@ -543,6 +562,7 @@ def cronjob(
                 enabled_toolsets=enabled_toolsets or None,
                 workdir=_normalize_optional_job_value(workdir),
                 profile=_normalize_optional_job_value(profile),
+                trigger=trigger,
                 no_agent=_no_agent,
             )
             return json.dumps(
@@ -695,6 +715,36 @@ def cronjob(
                             success=False,
                         )
                 updates["no_agent"] = target_no_agent
+            if watch_paths is not None:
+                if watch_paths:
+                    updates["trigger"] = parse_filesystem_trigger(
+                        watch_paths,
+                        events=events,
+                        patterns=patterns,
+                        ignore_patterns=ignore_patterns,
+                        recursive=True if recursive is None else recursive,
+                        debounce_seconds=debounce_seconds,
+                    )
+                else:
+                    updates["trigger"] = {"kind": "time"}
+            elif any(x is not None for x in (events, patterns, ignore_patterns, recursive, debounce_seconds)):
+                current_trigger = dict(job.get("trigger") or {})
+                if current_trigger.get("kind") != "filesystem":
+                    return tool_error(
+                        "Filesystem trigger options require watch_paths when the job is not already filesystem-triggered.",
+                        success=False,
+                    )
+                if events is not None:
+                    current_trigger["events"] = events
+                if patterns is not None:
+                    current_trigger["patterns"] = patterns
+                if ignore_patterns is not None:
+                    current_trigger["ignore_patterns"] = ignore_patterns
+                if recursive is not None:
+                    current_trigger["recursive"] = recursive
+                if debounce_seconds is not None:
+                    current_trigger["debounce_seconds"] = debounce_seconds
+                updates["trigger"] = current_trigger
             if repeat is not None:
                 # Normalize: treat 0 or negative as None (infinite)
                 normalized_repeat = None if repeat <= 0 else repeat
@@ -704,6 +754,7 @@ def cronjob(
             if schedule is not None:
                 parsed_schedule = parse_schedule(schedule)
                 updates["schedule"] = parsed_schedule
+                updates["trigger"] = {"kind": "time"}
                 updates["schedule_display"] = parsed_schedule.get("display", schedule)
                 if job.get("state") != "paused":
                     updates["state"] = "scheduled"
@@ -725,6 +776,7 @@ CRONJOB_SCHEMA = {
     "description": """Manage scheduled cron jobs with a single compressed tool.
 
 Use action='create' to schedule a new job from a prompt or one or more skills.
+For filesystem-triggered jobs, set watch_paths instead of schedule.
 Use action='list' to inspect jobs.
 Use action='update', 'pause', 'resume', 'remove', or 'run' to manage an existing job.
 
@@ -756,7 +808,36 @@ Important safety rule: cron-run sessions should not recursively schedule more cr
             },
             "schedule": {
                 "type": "string",
-                "description": "REQUIRED for action=create. For create/update: '30m', 'every 2h', '0 9 * * *', or ISO timestamp. Examples: '30m' (every 30 minutes), 'every 2h' (every 2 hours), '0 9 * * *' (daily at 9am), '2026-06-01T09:00:00' (one-shot). You MUST include this field when action=create."
+                "description": "REQUIRED for action=create unless watch_paths is set. For create/update: '30m', 'every 2h', '0 9 * * *', or ISO timestamp. Examples: '30m' (one-shot in 30 minutes), 'every 2h' (recurring), '0 9 * * *' (daily at 9am), '2026-06-01T09:00:00' (one-shot)."
+            },
+            "watch_paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional absolute filesystem paths to watch instead of a time schedule. When set on create, the job runs after matching file events. On update, pass an empty array to switch back to a time trigger; also set schedule in that update or keep an existing schedule."
+            },
+            "events": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["create", "modify", "delete", "move"]},
+                "description": "Filesystem event types that trigger the job. Defaults to create, modify, delete, and move."
+            },
+            "patterns": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional glob patterns to include for filesystem triggers, matched against the relative path, basename, or absolute path. Defaults to ['*']."
+            },
+            "ignore_patterns": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional glob patterns to ignore for filesystem triggers."
+            },
+            "recursive": {
+                "type": "boolean",
+                "default": True,
+                "description": "Whether filesystem watch paths recurse into subdirectories. Defaults to true."
+            },
+            "debounce_seconds": {
+                "type": "number",
+                "description": "Filesystem trigger debounce window in seconds. Defaults to 2.0; rapid matching events are coalesced into one cron run."
             },
             "name": {
                 "type": "string",
@@ -893,6 +974,12 @@ registry.register(
         enabled_toolsets=args.get("enabled_toolsets"),
         workdir=args.get("workdir"),
         profile=args.get("profile"),
+        watch_paths=args.get("watch_paths"),
+        events=args.get("events"),
+        patterns=args.get("patterns"),
+        ignore_patterns=args.get("ignore_patterns"),
+        recursive=args.get("recursive"),
+        debounce_seconds=args.get("debounce_seconds"),
         no_agent=args.get("no_agent"),
         task_id=kw.get("task_id"),
     ))(),

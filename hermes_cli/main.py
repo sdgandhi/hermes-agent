@@ -13544,7 +13544,7 @@ def main():
         "create", aliases=["add"], help="Create a scheduled job"
     )
     cron_create.add_argument(
-        "schedule", help="Schedule like '30m', 'every 2h', or '0 9 * * *'"
+        "schedule", nargs="?", help="Schedule like '30m', 'every 2h', or '0 9 * * *'. Omit when using --watch."
     )
     cron_create.add_argument(
         "prompt", nargs="?", help="Optional self-contained prompt or task instruction"
@@ -13589,6 +13589,50 @@ def main():
     cron_create.add_argument(
         "--profile",
         help="Hermes profile name to run the job under. Use 'default' for the root profile. Named profiles must already exist. Omit to preserve the scheduler's existing profile.",
+    )
+    cron_create.add_argument(
+        "--watch",
+        dest="watch_paths",
+        action="append",
+        help="Absolute filesystem path to watch. Repeat to watch multiple paths. When set, the job runs on matching filesystem events instead of a time schedule.",
+    )
+    cron_create.add_argument(
+        "--event",
+        dest="events",
+        action="append",
+        choices=["create", "modify", "delete", "move"],
+        help="Filesystem event type to trigger on. Repeatable. Defaults to all event types.",
+    )
+    cron_create.add_argument(
+        "--pattern",
+        dest="patterns",
+        action="append",
+        help="Glob pattern to include for filesystem triggers. Repeatable. Defaults to '*'.",
+    )
+    cron_create.add_argument(
+        "--ignore-pattern",
+        dest="ignore_patterns",
+        action="append",
+        help="Glob pattern to ignore for filesystem triggers. Repeatable.",
+    )
+    cron_create.add_argument(
+        "--recursive",
+        dest="recursive",
+        action="store_true",
+        default=None,
+        help="Watch subdirectories recursively (default).",
+    )
+    cron_create.add_argument(
+        "--non-recursive",
+        dest="recursive",
+        action="store_false",
+        help="Do not recurse into subdirectories for filesystem triggers.",
+    )
+    cron_create.add_argument(
+        "--debounce",
+        dest="debounce_seconds",
+        type=float,
+        help="Filesystem trigger debounce window in seconds (default: 2).",
     )
 
     # cron edit
@@ -13657,6 +13701,57 @@ def main():
     cron_edit.add_argument(
         "--profile",
         help="Hermes profile name to run the job under. Use 'default' for the root profile. Pass empty string to clear.",
+    )
+    cron_edit.add_argument(
+        "--watch",
+        dest="watch_paths",
+        action="append",
+        help="Replace filesystem watch paths. Repeat to watch multiple paths.",
+    )
+    cron_edit.add_argument(
+        "--clear-watch",
+        dest="watch_paths",
+        action="store_const",
+        const=[],
+        help="Clear filesystem trigger settings and return to time-based scheduling. Use with --schedule if the job has no stored time schedule.",
+    )
+    cron_edit.add_argument(
+        "--event",
+        dest="events",
+        action="append",
+        choices=["create", "modify", "delete", "move"],
+        help="Replace filesystem event types. Repeatable.",
+    )
+    cron_edit.add_argument(
+        "--pattern",
+        dest="patterns",
+        action="append",
+        help="Replace filesystem include patterns. Repeatable.",
+    )
+    cron_edit.add_argument(
+        "--ignore-pattern",
+        dest="ignore_patterns",
+        action="append",
+        help="Replace filesystem ignore patterns. Repeatable.",
+    )
+    cron_edit.add_argument(
+        "--recursive",
+        dest="recursive",
+        action="store_true",
+        default=None,
+        help="Set filesystem trigger recursion on.",
+    )
+    cron_edit.add_argument(
+        "--non-recursive",
+        dest="recursive",
+        action="store_false",
+        help="Set filesystem trigger recursion off.",
+    )
+    cron_edit.add_argument(
+        "--debounce",
+        dest="debounce_seconds",
+        type=float,
+        help="Set filesystem trigger debounce window in seconds.",
     )
 
     # lifecycle actions

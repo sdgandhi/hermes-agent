@@ -494,6 +494,22 @@ every 1d     → Every day
 2026-03-15T09:00:00    → One-time at March 15, 2026 9:00 AM
 ```
 
+### Filesystem triggers
+
+Filesystem-triggered jobs run when files change instead of on a clock. The
+gateway must be running, and the `watchdog` dependency must be installed
+(`hermes-agent[cron]` includes it).
+
+```bash
+hermes cron create --watch /srv/app/src --event modify --pattern "*.py" \
+  "Run the focused tests for the changed Python files and report failures."
+```
+
+Use `--watch` more than once to watch multiple paths. Events are `create`,
+`modify`, `delete`, and `move`; omit `--event` to listen for all of them.
+`--pattern` and `--ignore-pattern` accept globs, and rapid matching events are
+debounced into one run with the event list included in the cron prompt.
+
 ## Repeat behavior
 
 | Schedule type | Default repeat | Behavior |
@@ -501,6 +517,7 @@ every 1d     → Every day
 | One-shot (`30m`, timestamp) | 1 | Runs once |
 | Interval (`every 2h`) | forever | Runs until removed |
 | Cron expression | forever | Runs until removed |
+| Filesystem trigger | forever | Runs until removed |
 
 You can override it:
 
