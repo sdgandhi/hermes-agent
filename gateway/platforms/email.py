@@ -13,6 +13,9 @@ Environment variables:
     EMAIL_PASSWORD      — Email password or app-specific password
     EMAIL_POLL_INTERVAL — Seconds between mailbox checks (default: 15)
     EMAIL_ALLOWED_USERS — Comma-separated list of allowed sender addresses
+    EMAIL_IMAP_SECURITY — IMAP security mode: ssl, starttls, or none (default: ssl)
+    EMAIL_SMTP_SECURITY — SMTP security mode: starttls or none (default: starttls)
+    EMAIL_TLS_VERIFY    — Verify TLS certificates (default: true)
 """
 
 import asyncio
@@ -254,6 +257,13 @@ class EmailAdapter(BasePlatformAdapter):
         self._imap_port = int(os.getenv("EMAIL_IMAP_PORT", "993"))
         self._smtp_host = os.getenv("EMAIL_SMTP_HOST", "")
         self._smtp_port = int(os.getenv("EMAIL_SMTP_PORT", "587"))
+        self._imap_security = os.getenv("EMAIL_IMAP_SECURITY", "ssl").strip().lower()
+        self._smtp_security = os.getenv("EMAIL_SMTP_SECURITY", "starttls").strip().lower()
+        self._tls_verify = os.getenv("EMAIL_TLS_VERIFY", "true").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+        }
         self._poll_interval = int(os.getenv("EMAIL_POLL_INTERVAL", "15"))
 
         # Skip attachments — configured via config.yaml:
@@ -272,6 +282,40 @@ class EmailAdapter(BasePlatformAdapter):
         self._thread_context: Dict[str, Dict[str, str]] = {}
 
         logger.info("[Email] Adapter initialized for %s", self._address)
+
+    def _tls_context(self) -> ssl.SSLContext:
+        if self._tls_verify:
+            return ssl.create_default_context()
+        return ssl._create_unverified_context()
+
+    def _open_imap(self) -> "imaplib.IMAP4":
+        if self._imap_security == "ssl":
+            return imaplib.IMAP4_SSL(
+                self._imap_host,
+                self._imap_port,
+                timeout=30,
+                ssl_context=self._tls_context(),
+            )
+
+        if self._imap_security not in {"starttls", "none"}:
+            raise ValueError("EMAIL_IMAP_SECURITY must be ssl, starttls, or none")
+
+        imap = imaplib.IMAP4(self._imap_host, self._imap_port, timeout=30)
+        if self._imap_security == "starttls":
+            imap.starttls(ssl_context=self._tls_context())
+        return imap
+
+    def _open_smtp(self) -> "smtplib.SMTP":
+        smtp = smtplib.SMTP(self._smtp_host, self._smtp_port, timeout=30)
+        if self._smtp_security == "starttls":
+            smtp.starttls(context=self._tls_context())
+        elif self._smtp_security != "none":
+            try:
+                smtp.quit()
+            except Exception:
+                smtp.close()
+            raise ValueError("EMAIL_SMTP_SECURITY must be starttls or none")
+        return smtp
 
     def _trim_seen_uids(self) -> None:
         """Keep only the most recent UIDs to prevent unbounded memory growth.
@@ -297,7 +341,7 @@ class EmailAdapter(BasePlatformAdapter):
         """Connect to the IMAP server and start polling for new messages."""
         try:
             # Test IMAP connection
-            imap = imaplib.IMAP4_SSL(self._imap_host, self._imap_port, timeout=30)
+            imap = self._open_imap()
             imap.login(self._address, self._password)
             _send_imap_id(imap)
             # Mark all existing messages as seen so we only process new ones
@@ -316,8 +360,7 @@ class EmailAdapter(BasePlatformAdapter):
 
         try:
             # Test SMTP connection
-            smtp = smtplib.SMTP(self._smtp_host, self._smtp_port, timeout=30)
-            smtp.starttls(context=ssl.create_default_context())
+            smtp = self._open_smtp()
             smtp.login(self._address, self._password)
             smtp.quit()
             logger.info("[Email] SMTP connection test passed.")
@@ -365,7 +408,7 @@ class EmailAdapter(BasePlatformAdapter):
         """Fetch new (unseen) messages from IMAP. Runs in executor thread."""
         results = []
         try:
-            imap = imaplib.IMAP4_SSL(self._imap_host, self._imap_port, timeout=30)
+            imap = self._open_imap()
             try:
                 imap.login(self._address, self._password)
                 _send_imap_id(imap)
@@ -548,9 +591,8 @@ class EmailAdapter(BasePlatformAdapter):
 
         msg.attach(MIMEText(body, "plain", "utf-8"))
 
-        smtp = smtplib.SMTP(self._smtp_host, self._smtp_port, timeout=30)
+        smtp = self._open_smtp()
         try:
-            smtp.starttls(context=ssl.create_default_context())
             smtp.login(self._address, self._password)
             smtp.send_message(msg)
         finally:
@@ -670,9 +712,8 @@ class EmailAdapter(BasePlatformAdapter):
             except Exception as e:
                 logger.warning("[Email] Failed to attach %s: %s", file_path, e)
 
-        smtp = smtplib.SMTP(self._smtp_host, self._smtp_port, timeout=30)
+        smtp = self._open_smtp()
         try:
-            smtp.starttls(context=ssl.create_default_context())
             smtp.login(self._address, self._password)
             smtp.send_message(msg)
         finally:
@@ -749,9 +790,8 @@ class EmailAdapter(BasePlatformAdapter):
             part.add_header("Content-Disposition", f"attachment; filename={fname}")
             msg.attach(part)
 
-        smtp = smtplib.SMTP(self._smtp_host, self._smtp_port, timeout=30)
+        smtp = self._open_smtp()
         try:
-            smtp.starttls(context=ssl.create_default_context())
             smtp.login(self._address, self._password)
             smtp.send_message(msg)
         finally:

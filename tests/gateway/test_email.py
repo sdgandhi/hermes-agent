@@ -725,6 +725,114 @@ class TestSendMethods(unittest.TestCase):
         self.assertEqual(info["subject"], "Test")
 
 
+class TestEmailSecurityModes(unittest.TestCase):
+    """Test configurable IMAP/SMTP security settings."""
+
+    def _make_adapter(self, **overrides):
+        from gateway.config import PlatformConfig
+
+        env = {
+            "EMAIL_ADDRESS": "hermes@test.com",
+            "EMAIL_PASSWORD": "secret",
+            "EMAIL_IMAP_HOST": "imap.test.com",
+            "EMAIL_IMAP_PORT": "993",
+            "EMAIL_SMTP_HOST": "smtp.test.com",
+            "EMAIL_SMTP_PORT": "587",
+        }
+        env.update(overrides)
+        with patch.dict(os.environ, env, clear=True):
+            from gateway.platforms.email import EmailAdapter
+
+            return EmailAdapter(PlatformConfig(enabled=True))
+
+    def test_default_imap_uses_ssl_with_verified_context(self):
+        """Default IMAP mode should remain SSL with certificate verification."""
+        import ssl
+
+        adapter = self._make_adapter()
+        mock_imap = MagicMock()
+
+        with patch("imaplib.IMAP4_SSL", return_value=mock_imap) as mock_imap_ssl:
+            result = adapter._open_imap()
+
+        self.assertIs(result, mock_imap)
+        mock_imap_ssl.assert_called_once()
+        _, kwargs = mock_imap_ssl.call_args
+        self.assertIsInstance(kwargs["ssl_context"], ssl.SSLContext)
+        self.assertEqual(kwargs["ssl_context"].verify_mode, ssl.CERT_REQUIRED)
+
+    def test_imap_starttls_uses_plain_socket_then_starttls(self):
+        """EMAIL_IMAP_SECURITY=starttls should upgrade a plain IMAP connection."""
+        import ssl
+
+        adapter = self._make_adapter(EMAIL_IMAP_SECURITY="starttls")
+        mock_imap = MagicMock()
+
+        with patch("imaplib.IMAP4", return_value=mock_imap) as mock_imap_cls:
+            result = adapter._open_imap()
+
+        self.assertIs(result, mock_imap)
+        mock_imap_cls.assert_called_once_with("imap.test.com", 993, timeout=30)
+        mock_imap.starttls.assert_called_once()
+        _, kwargs = mock_imap.starttls.call_args
+        self.assertIsInstance(kwargs["ssl_context"], ssl.SSLContext)
+
+    def test_imap_none_uses_plain_socket_without_starttls(self):
+        """EMAIL_IMAP_SECURITY=none should leave the IMAP connection plaintext."""
+        adapter = self._make_adapter(EMAIL_IMAP_SECURITY="none")
+        mock_imap = MagicMock()
+
+        with patch("imaplib.IMAP4", return_value=mock_imap):
+            result = adapter._open_imap()
+
+        self.assertIs(result, mock_imap)
+        mock_imap.starttls.assert_not_called()
+
+    def test_invalid_imap_security_raises_before_opening_connection(self):
+        """Invalid IMAP security should fail before a network connection is opened."""
+        adapter = self._make_adapter(EMAIL_IMAP_SECURITY="bogus")
+
+        with patch("imaplib.IMAP4") as mock_imap, \
+             patch("imaplib.IMAP4_SSL") as mock_imap_ssl:
+            with self.assertRaisesRegex(ValueError, "EMAIL_IMAP_SECURITY"):
+                adapter._open_imap()
+
+        mock_imap.assert_not_called()
+        mock_imap_ssl.assert_not_called()
+
+    def test_smtp_none_skips_starttls(self):
+        """EMAIL_SMTP_SECURITY=none should send without STARTTLS."""
+        adapter = self._make_adapter(EMAIL_SMTP_SECURITY="none")
+        mock_smtp = MagicMock()
+
+        with patch("smtplib.SMTP", return_value=mock_smtp):
+            result = adapter._open_smtp()
+
+        self.assertIs(result, mock_smtp)
+        mock_smtp.starttls.assert_not_called()
+
+    def test_invalid_smtp_security_closes_connection(self):
+        """Invalid SMTP security should close the connection it opened."""
+        adapter = self._make_adapter(EMAIL_SMTP_SECURITY="bogus")
+        mock_smtp = MagicMock()
+
+        with patch("smtplib.SMTP", return_value=mock_smtp):
+            with self.assertRaisesRegex(ValueError, "EMAIL_SMTP_SECURITY"):
+                adapter._open_smtp()
+
+        mock_smtp.quit.assert_called_once()
+
+    def test_tls_verify_false_uses_unverified_context(self):
+        """EMAIL_TLS_VERIFY=false should allow private/self-signed local servers."""
+        import ssl
+
+        adapter = self._make_adapter(EMAIL_TLS_VERIFY="false")
+        context = adapter._tls_context()
+
+        self.assertFalse(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_NONE)
+
+
 class TestConnectDisconnect(unittest.TestCase):
     """Test IMAP/SMTP connection lifecycle."""
 
